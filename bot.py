@@ -64,8 +64,15 @@ def http_json(url: str, api_key: str | None = None, body: dict | None = None):
     if data:
         headers["content-type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers)
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        return json.load(resp)
+    attempts = 1 if data else 3  # never blindly retry a POST
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                return json.load(resp)
+        except Exception:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(3)
 
 
 class State:
@@ -184,13 +191,45 @@ class Bot:
             return {"order": {"id": "dry", "status": "dry"}}
         try:
             accepted = http_json(API + "/v1/orders", self.key, body)
-        except Exception as exc:  # refused orders are not fills; log and move on
+        except Exception as exc:
+            # A dropped connection is ambiguous: the order may have been
+            # accepted. Look it up by client_order_id before giving up.
+            found = self.find_order(body["client_order_id"])
+            if found:
+                log(f"order {body['client_order_id']} confirmed after "
+                    f"connection error: {found.get('status')}")
+                return {"order": found}
             log(f"order refused {symbol} {side} {qty_text}: {exc}")
             return None
         order = accepted.get("order", {})
         log(f"order mf1.{COMMIT8}.{n} {side} {qty_text} {symbol} "
             f"status={order.get('status')} id={order.get('id')}")
         return accepted
+
+    def find_order(self, client_order_id: str) -> dict | None:
+        try:
+            data = http_json(API + "/v1/orders?limit=50", self.key)
+        except Exception:
+            return None
+        for item in data.get("items", []):
+            if item.get("client_order_id") == client_order_id:
+                return item
+        return None
+
+    def reconcile_wings(self, quotes: dict) -> None:
+        """If a wing fill landed but its short leg never opened (dropped
+        connection), complete the spread so the condor is whole."""
+        held = self.positions()
+        known = {p["short"] for p in self.state.spreads}
+        for plan in self.plan_spreads(quotes):
+            if plan["short"] in known:
+                continue
+            if held.get(plan["wing"], 0) > 0 and held.get(plan["short"], 0) == 0:
+                log(f"reconcile: wing {plan['wing']} held, selling short")
+                if self.order(plan["short"], "sell", plan["coins"]):
+                    plan["opened_at"] = datetime.now(timezone.utc).isoformat()
+                    self.state.spreads.append(plan)
+                    self.state.save()
 
     # -- credit spreads -------------------------------------------------
     def plan_spreads(self, quotes: dict) -> list[dict]:
@@ -267,8 +306,16 @@ class Bot:
 
     def close_spread(self, plan: dict, reason: str) -> bool:
         # Buy back the short first; the long wing alone is defined-risk.
-        ok = bool(self.order(plan["short"], "buy", plan["coins"]))
-        ok = bool(self.order(plan["wing"], "sell", plan["coins"])) and ok
+        # Exit in slices (BTC 0.03, ETH 0.5) to limit market impact;
+        # Deribit fees are proportional, so slicing costs no extra fee.
+        slice_size = 0.03 if plan["base"] == "BTC_USDC" else 0.5
+        ok = True
+        for symbol, side in ((plan["short"], "buy"), (plan["wing"], "sell")):
+            remaining = plan["coins"]
+            while remaining > 1e-9:
+                qty = min(slice_size, remaining)
+                ok = bool(self.order(symbol, side, round(qty, 4))) and ok
+                remaining = round(remaining - qty, 4)
         if ok:
             self.state.spreads.remove(plan)
             self.state.save()
@@ -278,6 +325,13 @@ class Bot:
 
     # -- US listed leg ----------------------------------------------------
     def spy_spot(self) -> float | None:
+        try:
+            data = http_json(
+                "https://query2.finance.yahoo.com/v8/finance/chart/SPY"
+                "?interval=1d&range=5d")
+            return float(data["chart"]["result"][0]["meta"]["regularMarketPrice"])
+        except Exception:
+            pass
         try:
             data = http_json(
                 "https://api.nasdaq.com/api/quote/SPY/info?assetclass=etf")
@@ -390,6 +444,8 @@ class Bot:
         if self.state.locked or now >= FLATTEN_DERIBIT:
             return
         quotes = deribit_quotes()
+        if self.state.opened_once and len(self.state.spreads) < 4:
+            self.reconcile_wings(quotes)
         # Manage open spreads: spot too close to a short strike -> close.
         for plan in list(self.state.spreads):
             row = quotes.get(plan["short"])
